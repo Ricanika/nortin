@@ -70,6 +70,40 @@ export function usePdvBundle(enabled: boolean, tasks: Task[]): PdvBundle {
   return { ...state, reload };
 }
 
+/** Reduz a foto da câmera (3–5 MB) para ~1600px JPEG antes de enviar: sobe rápido pelo 4G. */
+async function shrinkImage(file: File, max = 1600, quality = 0.82): Promise<File> {
+  if (!file.type.startsWith("image/") || file.type === "image/gif") return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    if (scale === 1 && file.size < 900_000) return file;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bmp.width * scale);
+    canvas.height = Math.round(bmp.height * scale);
+    canvas.getContext("2d")!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", quality));
+    if (!blob || blob.size >= file.size) return file;
+    return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
+}
+
+/** Foto em tela cheia (toque fora ou no ✕ para fechar). */
+function PhotoViewer({ url, onClose }: { url: string; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/90 p-3" onClick={onClose} role="dialog" aria-modal="true">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={url} alt="" className="max-h-full max-w-full rounded-lg object-contain" />
+      <button onClick={onClose} aria-label="Fechar" className="absolute right-3 top-3 flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-xl text-white">
+        ✕
+      </button>
+    </div>
+  );
+}
+
+const MAX_PHOTOS = 10;
+
 export const taskImpact = (t: Task, b: PdvBundle): Impact | null =>
   t.pdv_codparc ? computeImpact(visitDate(t), b.sales.filter((s) => s.codparc === t.pdv_codparc), b.base) : null;
 
@@ -281,6 +315,10 @@ export function PdvPanel({
 
       <BeforeAfterPhotos
         photos={pdv.photos ?? {}}
+        remove={async (url) => {
+          const path = url.split("/object/public/pdv/")[1];
+          if (path) await supabase.storage.from("pdv").remove([decodeURIComponent(path)]);
+        }}
         upload={async (file) => {
           const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
           const path = `${workspace.id}/${task.id}/${crypto.randomUUID()}.${ext}`;
@@ -386,63 +424,108 @@ function Checklist({ value, onChange }: { value: Record<string, boolean>; onChan
 function BeforeAfterPhotos({
   photos,
   upload,
+  remove,
   onChange,
 }: {
   photos: NonNullable<PdvData["photos"]>;
   upload: (f: File) => Promise<string>;
+  remove: (url: string) => Promise<void>;
   onChange: (p: NonNullable<PdvData["photos"]>) => void;
 }) {
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<{ kind: string; done: number; total: number } | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  async function add(kind: "antes" | "depois", files: FileList | null) {
-    if (!files?.length) return;
-    setBusy(kind);
-    setErr(null);
+  const [view, setView] = useState<string | null>(null);
+
+  async function add(kind: "antes" | "depois", input: HTMLInputElement) {
+    const files = Array.from(input.files ?? []);
+    input.value = ""; // permite tirar outra foto em seguida
+    if (!files.length) return;
+    const room = MAX_PHOTOS - (photos[kind]?.length ?? 0);
+    if (room <= 0) return setErr(`Já tem ${MAX_PHOTOS} fotos de ${kind}. Exclua alguma para adicionar outra.`);
+    const pick = files.slice(0, room);
+    setErr(files.length > room ? `Só cabem mais ${room}: enviei as ${room} primeiras.` : null);
+    setBusy({ kind, done: 0, total: pick.length });
+    const urls: string[] = [];
     try {
-      const urls: string[] = [];
-      for (const f of Array.from(files)) urls.push(await upload(f));
-      onChange({ ...photos, [kind]: [...(photos[kind] ?? []), ...urls] });
+      for (const f of pick) {
+        urls.push(await upload(await shrinkImage(f)));
+        setBusy({ kind, done: urls.length, total: pick.length });
+      }
     } catch (e) {
       setErr(`Não deu para enviar: ${(e as Error).message}`);
     }
+    if (urls.length) onChange({ ...photos, [kind]: [...(photos[kind] ?? []), ...urls] });
     setBusy(null);
   }
+
+  function del(kind: "antes" | "depois", url: string) {
+    if (!window.confirm("Excluir esta foto?")) return;
+    onChange({ ...photos, [kind]: (photos[kind] ?? []).filter((u) => u !== url) });
+    void remove(url);
+  }
+
   return (
     <div>
       <div className="mb-1 text-xs font-semibold text-slate-700">📸 Fotos da gôndola</div>
-      <div className="grid grid-cols-2 gap-3">
-        {(["antes", "depois"] as const).map((kind) => (
-          <div key={kind}>
-            <div className="mb-1 text-[11px] font-medium uppercase text-slate-400">{kind}</div>
-            <div className="flex flex-wrap gap-1.5">
-              {(photos[kind] ?? []).map((url) => (
-                <div key={url} className="group relative h-16 w-16 overflow-hidden rounded-md border bg-slate-100">
-                  <a href={url} target="_blank" rel="noopener noreferrer">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={url} alt={`foto ${kind}`} className="h-full w-full object-cover" />
-                  </a>
-                  <button
-                    onClick={() => onChange({ ...photos, [kind]: (photos[kind] ?? []).filter((u) => u !== url) })}
-                    className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-[10px] text-white"
-                    aria-label="Remover foto"
-                  >
-                    ✕
-                  </button>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {(["antes", "depois"] as const).map((kind) => {
+          const list = photos[kind] ?? [];
+          const full = list.length >= MAX_PHOTOS;
+          const sending = busy?.kind === kind;
+          return (
+            <div key={kind} className="rounded-lg border p-2">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase text-slate-500">{kind}</span>
+                <span className={`text-[11px] tabular-nums ${full ? "text-amber-600" : "text-slate-400"}`}>
+                  {list.length}/{MAX_PHOTOS}
+                </span>
+              </div>
+              {list.length > 0 && (
+                <div className="mb-2 grid grid-cols-4 gap-1.5 sm:grid-cols-3">
+                  {list.map((url) => (
+                    <div key={url} className="relative aspect-square overflow-hidden rounded-md border bg-slate-100">
+                      <button onClick={() => setView(url)} className="h-full w-full" aria-label={`Ver foto ${kind}`}>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={url} alt={`foto ${kind}`} className="h-full w-full object-cover" />
+                      </button>
+                      <button
+                        onClick={() => del(kind, url)}
+                        className="absolute right-0.5 top-0.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-xs text-white active:bg-red-600"
+                        aria-label="Excluir foto"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-              <label className="flex h-16 w-16 cursor-pointer flex-col items-center justify-center rounded-md border-2 border-dashed text-[10px] text-slate-500 hover:border-violet-400">
-                {busy === kind ? "…" : (
-                  <>
-                    <span className="text-lg">📷</span>foto
-                  </>
-                )}
-                <input type="file" accept="image/*" capture="environment" multiple hidden onChange={(e) => void add(kind, e.target.files)} />
-              </label>
+              )}
+              <div className="flex gap-1.5">
+                {/* Câmera direta: no celular abre a câmera traseira na hora */}
+                <label
+                  className={`flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md py-2.5 text-sm font-medium ${
+                    full || sending ? "pointer-events-none bg-slate-100 text-slate-400" : "bg-violet-600 text-white active:bg-violet-700"
+                  }`}
+                >
+                  📷 {sending ? `Enviando ${busy!.done}/${busy!.total}…` : "Câmera"}
+                  <input type="file" accept="image/*" capture="environment" hidden disabled={full || sending} onChange={(e) => void add(kind, e.currentTarget)} />
+                </label>
+                {/* Galeria: escolher várias de uma vez */}
+                <label
+                  className={`flex cursor-pointer items-center justify-center gap-1 rounded-md border px-3 py-2.5 text-sm ${
+                    full || sending ? "pointer-events-none text-slate-300" : "text-slate-600 active:bg-slate-50"
+                  }`}
+                  title="Escolher da galeria (várias de uma vez)"
+                >
+                  🖼️<span className="hidden sm:inline"> Galeria</span>
+                  <input type="file" accept="image/*" multiple hidden disabled={full || sending} onChange={(e) => void add(kind, e.currentTarget)} />
+                </label>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
-      {err && <p className="mt-1 text-xs text-red-600">{err}</p>}
+      {err && <p className="mt-1 text-xs text-amber-700">{err}</p>}
+      {view && <PhotoViewer url={view} onClose={() => setView(null)} />}
     </div>
   );
 }
@@ -455,6 +538,7 @@ function CurveList({ taskId, codparc }: { taskId: string; codparc: number }) {
   const [photos, setPhotos] = useState<Record<number, string>>({});
   const [stock, setStock] = useState<Record<number, number | null>>({});
   const [showAll, setShowAll] = useState(false);
+  const [view, setView] = useState<string | null>(null);
 
   useEffect(() => {
     supabase
@@ -465,7 +549,7 @@ function CurveList({ taskId, codparc }: { taskId: string; codparc: number }) {
       .then(async ({ data }) => {
         const list = (data ?? []) as PdvCurveItem[];
         setItems(list);
-        const codes = list.slice(0, 60).map((i) => i.codprod);
+        const codes = list.map((i) => i.codprod);
         if (codes.length) {
           const { data: ph } = await supabase.from("pdv_product_photos").select("codprod, url").in("codprod", codes);
           setPhotos(Object.fromEntries((ph ?? []).map((p) => [p.codprod, p.url])));
@@ -485,8 +569,9 @@ function CurveList({ taskId, codparc }: { taskId: string; codparc: number }) {
     await supabase.from("pdv_stock").upsert({ task_id: taskId, codprod, qty });
   }
 
-  async function uploadPhoto(codprod: number, file: File | undefined) {
-    if (!file) return;
+  async function uploadPhoto(codprod: number, raw: File | undefined) {
+    if (!raw) return;
+    const file = await shrinkImage(raw, 1000);
     const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
     const path = `${workspace.id}/produtos/${codprod}-${crypto.randomUUID()}.${ext}`;
     const { error } = await supabase.storage.from("pdv").upload(path, file, { contentType: file.type });
@@ -514,17 +599,32 @@ function CurveList({ taskId, codparc }: { taskId: string; codparc: number }) {
       <div className="divide-y rounded-lg border">
         {shown.map((i) => (
           <div key={i.codprod} className="flex items-center gap-2.5 px-2 py-2">
-            <label className="relative h-12 w-12 shrink-0 cursor-pointer overflow-hidden rounded-md border bg-slate-50" title="Trocar foto do produto">
+            <div className="relative h-16 w-16 shrink-0">
               {photos[i.codprod] ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={photos[i.codprod]} alt="" className="h-full w-full object-cover" />
+                <>
+                  <button
+                    onClick={() => setView(photos[i.codprod])}
+                    className="h-16 w-16 overflow-hidden rounded-md border bg-white"
+                    aria-label={`Ampliar foto de ${i.descricao}`}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={photos[i.codprod]} alt="" loading="lazy" className="h-full w-full object-contain" />
+                  </button>
+                  <label
+                    className="absolute -bottom-1 -right-1 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border bg-white text-[11px] shadow"
+                    title="Trocar foto do produto"
+                  >
+                    📷
+                    <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => void uploadPhoto(i.codprod, e.target.files?.[0])} />
+                  </label>
+                </>
               ) : (
-                <span className="flex h-full w-full flex-col items-center justify-center text-[9px] text-slate-400">
-                  <span className="text-base">📷</span>foto
-                </span>
+                <label className="flex h-16 w-16 cursor-pointer flex-col items-center justify-center rounded-md border border-dashed bg-slate-50 text-[10px] text-slate-400" title="Tirar foto do produto">
+                  <span className="text-lg">📷</span>foto
+                  <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => void uploadPhoto(i.codprod, e.target.files?.[0])} />
+                </label>
               )}
-              <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => void uploadPhoto(i.codprod, e.target.files?.[0])} />
-            </label>
+            </div>
             <div className="min-w-0 flex-1">
               <div className="line-clamp-2 text-sm leading-snug text-slate-800">{i.descricao}</div>
               <div className="text-[11px] tabular-nums text-slate-400">
@@ -552,6 +652,7 @@ function CurveList({ taskId, codparc }: { taskId: string; codparc: number }) {
           {showAll ? "Mostrar só a curva A" : `Ver todos os ${items.length} produtos (curvas B e C)`}
         </button>
       )}
+      {view && <PhotoViewer url={view} onClose={() => setView(null)} />}
     </div>
   );
 }
