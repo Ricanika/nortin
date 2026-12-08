@@ -71,21 +71,47 @@ export function usePdvBundle(enabled: boolean, tasks: Task[]): PdvBundle {
 }
 
 /** Reduz a foto da câmera (3–5 MB) para ~1600px JPEG antes de enviar: sobe rápido pelo 4G. */
-async function shrinkImage(file: File, max = 1600, quality = 0.82): Promise<File> {
-  if (!file.type.startsWith("image/") || file.type === "image/gif") return file;
+async function shrinkImage(file: File, max = 1280, quality = 0.78): Promise<File> {
+  if (!file.type.startsWith("image/") || file.type === "image/gif" || file.size < 500_000) return file;
+  // Celular com pouca memória: fotos da câmera (muitos MP) estouravam a memória ao reduzir.
+  // Aqui a imagem é decodificada JÁ no tamanho pequeno (createImageBitmap com resize), sem
+  // segurar a imagem gigante na RAM. Se algo falhar, envia o original — nunca trava o app.
+  let objectUrl: string | null = null;
   try {
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
-    if (scale === 1 && file.size < 900_000) return file;
+    if (typeof createImageBitmap !== "function") return file;
+    objectUrl = URL.createObjectURL(file);
+    const { w, h } = await new Promise<{ w: number; h: number }>((res, rej) => {
+      const im = new Image();
+      im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight });
+      im.onerror = () => rej(new Error("imagem inválida"));
+      im.src = objectUrl!;
+    });
+    if (!w || !h) return file;
+    const scale = Math.min(1, max / Math.max(w, h));
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+    // decodifica direto no tamanho final (poupa memória nas fotos grandes)
+    const bmp = await createImageBitmap(file, { resizeWidth: tw, resizeHeight: th, resizeQuality: "medium" }).catch(() => null);
+    if (!bmp) return file;
     const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bmp.width * scale);
-    canvas.height = Math.round(bmp.height * scale);
-    canvas.getContext("2d")!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bmp.close?.();
+      return file;
+    }
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close?.();
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", quality));
-    if (!blob || blob.size >= file.size) return file;
+    canvas.width = 0;
+    canvas.height = 0; // libera a memória do canvas
+    if (!blob) return file;
     return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
   } catch {
     return file;
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
 }
 
